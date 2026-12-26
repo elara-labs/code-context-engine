@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Iterator, Sequence
 
@@ -18,6 +19,25 @@ def batched_params(items: Sequence, size: int = _SQL_PARAM_BATCH) -> Iterator[li
         yield list(items[i : i + size])
 
 
+# Waits between tries of a refused rename on Windows, half a second in total.
+_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.15, 0.2)
+
+
+def _replace_file(src: str, dst: Path) -> None:
+    """`os.replace`, tried again on Windows while another program has `dst` open.
+
+    Windows refuses to replace a file that is open, even for reading: by another
+    `cce` process, an antivirus or a search indexer. They hold it for moments.
+    """
+    for delay in _REPLACE_RETRY_DELAYS if sys.platform == "win32" else ():
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
 def atomic_write_text(path: Path, data: str) -> None:
     """Write `data` to `path` via a tempfile + os.replace.
 
@@ -25,7 +45,8 @@ def atomic_write_text(path: Path, data: str) -> None:
     crash mid-write leaves a zero-byte or partial file. The next load reads
     that as `{}` and silently loses everything. The tempfile-then-rename
     pattern keeps the existing file intact until the new one is fully on
-    disk; the rename is atomic on POSIX.
+    disk; the rename is atomic on POSIX. On Windows it is tried again for a
+    moment when another program has the target open.
 
     Creates the parent directory if it doesn't exist (or was deleted by a
     concurrent process between an earlier mkdir and this call).
@@ -39,7 +60,7 @@ def atomic_write_text(path: Path, data: str) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_name, path)
+        _replace_file(tmp_name, path)
     except Exception:
         # Best-effort cleanup if anything went wrong before the rename.
         try:
