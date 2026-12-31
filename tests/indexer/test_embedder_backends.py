@@ -446,3 +446,55 @@ def test_ollama_available_handles_unreachable(monkeypatch):
 
     monkeypatch.setattr("httpx.get", boom)
     assert _ollama_available("http://10.255.255.1:11434") is False
+
+
+# ── Fastembed thread cap (#170) ─────────────────────────────────────────
+
+
+class _FakeFastembedModel:
+    captured_kwargs: list[dict] = []
+
+    def __init__(self, model_name, **kwargs):
+        type(self).captured_kwargs.append(kwargs)
+
+    def embed(self, texts, batch_size=64, parallel=None):
+        class _Vec(list):
+            def tolist(self):
+                return list(self)
+
+        for _ in texts:
+            yield _Vec([0.0, 0.0, 0.0, 0.0])
+
+
+def _install_fake_fastembed(monkeypatch):
+    import sys
+    import types
+
+    _FakeFastembedModel.captured_kwargs = []
+    fake = types.ModuleType("fastembed")
+    fake.TextEmbedding = _FakeFastembedModel
+    monkeypatch.setitem(sys.modules, "fastembed", fake)
+
+
+def test_fastembed_backend_passes_resolved_thread_cap(monkeypatch, tmp_path):
+    _install_fake_fastembed(monkeypatch)
+    monkeypatch.setenv("CCE_ORT_THREADS", "2")
+    monkeypatch.setattr(
+        "context_engine.indexer.embedder._resolve_cache_dir", lambda: tmp_path
+    )
+
+    FastembedBackend(model_name="all-MiniLM-L6-v2")
+
+    assert _FakeFastembedModel.captured_kwargs[0]["threads"] == 2
+
+
+def test_fastembed_backend_omits_threads_when_cap_disabled(monkeypatch, tmp_path):
+    _install_fake_fastembed(monkeypatch)
+    monkeypatch.setenv("CCE_ORT_THREADS", "0")
+    monkeypatch.setattr(
+        "context_engine.indexer.embedder._resolve_cache_dir", lambda: tmp_path
+    )
+
+    FastembedBackend(model_name="all-MiniLM-L6-v2")
+
+    assert "threads" not in _FakeFastembedModel.captured_kwargs[0]

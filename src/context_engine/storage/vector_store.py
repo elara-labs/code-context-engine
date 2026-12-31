@@ -11,6 +11,7 @@ import logging
 import os
 import sqlite3
 import struct
+import time
 from threading import RLock
 
 from context_engine.models import Chunk, ChunkType
@@ -18,6 +19,32 @@ from context_engine.models import Chunk, ChunkType
 log = logging.getLogger(__name__)
 
 _MAX_CONTENT_CHARS = 5_000
+
+# Concurrent ``cce serve`` processes can both open the same vectors.db at
+# startup. A short default timeout makes the WAL pragma fail with
+# "database is locked" before either process gets going (#170).
+_SQLITE_CONNECT_TIMEOUT_S = 30.0
+_SQLITE_BUSY_TIMEOUT_MS = 30_000
+_WAL_MAX_ATTEMPTS = 5
+_WAL_RETRY_BASE_DELAY_S = 0.05
+
+
+def _execute_with_busy_retry(
+    conn: sqlite3.Connection,
+    sql: str,
+    *,
+    max_attempts: int = _WAL_MAX_ATTEMPTS,
+    base_delay: float = _WAL_RETRY_BASE_DELAY_S,
+):
+    """Run a pragma, retrying briefly while another connection holds a lock."""
+    for attempt in range(max_attempts):
+        try:
+            return conn.execute(sql)
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if ("locked" not in message and "busy" not in message) or attempt + 1 >= max_attempts:
+                raise
+            time.sleep(base_delay * (2 ** attempt))
 
 
 def _to_list(embedding) -> list[float]:
@@ -51,7 +78,11 @@ class VectorStore:
 
     def _connect(self) -> sqlite3.Connection:
         import sqlite_vec
-        conn = sqlite3.connect(self._db_file, check_same_thread=False)
+        conn = sqlite3.connect(
+            self._db_file,
+            check_same_thread=False,
+            timeout=_SQLITE_CONNECT_TIMEOUT_S,
+        )
         try:
             conn.enable_load_extension(True)
             sqlite_vec.load(conn)
@@ -69,7 +100,8 @@ class VectorStore:
                 "  uv tool install --python /opt/homebrew/bin/python3 "
                 "--force code-context-engine"
             ) from None
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+        _execute_with_busy_retry(conn, "PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 

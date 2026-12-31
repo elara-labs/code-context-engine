@@ -307,3 +307,42 @@ async def test_legacy_db_without_column_is_migrated(tmp_path):
     row = await reopened.get_by_id("old_row")
     assert row is not None
     assert "modified_ts" not in row.metadata  # NULL column → neutral recency
+
+
+def test_vector_store_sets_busy_timeout(store):
+    timeout_ms = store._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert timeout_ms >= 30000
+
+
+def test_vector_store_retries_locked_wal_pragma(tmp_path, monkeypatch):
+    """Concurrent startup can return 'database is locked' on the WAL pragma."""
+    import context_engine.storage.vector_store as vector_store_mod
+
+    real_connect = vector_store_mod.sqlite3.connect
+    captured = {}
+    wal_attempts = {"count": 0}
+
+    class FlakyConnection:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, *args, **kwargs):
+            if sql.strip().upper().startswith("PRAGMA JOURNAL_MODE=WAL"):
+                wal_attempts["count"] += 1
+                if wal_attempts["count"] == 1:
+                    raise sqlite3.OperationalError("database is locked")
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    def fake_connect(*args, **kwargs):
+        captured.update(kwargs)
+        return FlakyConnection(real_connect(*args, **kwargs))
+
+    monkeypatch.setattr(vector_store_mod.sqlite3, "connect", fake_connect)
+
+    VectorStore(db_path=str(tmp_path / "db"))
+
+    assert wal_attempts["count"] == 2
+    assert captured["timeout"] >= 30.0
