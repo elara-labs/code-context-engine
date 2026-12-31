@@ -205,8 +205,17 @@ class FastembedBackend:
         except OSError as exc:
             log.warning("Could not create fastembed cache dir %s: %s", cache_dir, exc)
         _sweep_incomplete_downloads(cache_dir)
+        # ONNX Runtime does not consistently honour the thread-count env vars
+        # set by ``cap_ort_threads``; pass the resolved cap directly so the
+        # session's intra/inter-op pools stay bounded (#170).
+        from context_engine.resource_governor import cap_ort_threads
+
+        ort_threads = cap_ort_threads()
+        model_kwargs = {"cache_dir": str(cache_dir)}
+        if ort_threads > 0:
+            model_kwargs["threads"] = ort_threads
         try:
-            self._model = TextEmbedding(resolved, cache_dir=str(cache_dir))
+            self._model = TextEmbedding(resolved, **model_kwargs)
         except Exception as exc:
             raise RuntimeError(
                 f"Failed to load embedding model '{model_name}'. "
